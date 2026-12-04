@@ -114,6 +114,11 @@ end
 
 function analytic_init()
    con:query("SET SESSION autocommit = 1")
+   -- Without --duckdb the server may have no DuckDB plugin (a baseline on
+   -- plain MySQL / Percona Server): no DuckDB setting is touched.
+   if not duckdb_on() then
+      return
+   end
    con:query("SET SESSION use_secondary_engine = " .. sysbench.opt.analytic_mode)
    -- No wait for the applier: the newest commits may still be queued.
    con:query("SET SESSION duckdb_offload_wait_applied = " ..
@@ -125,13 +130,21 @@ local function session_offloads()
    return tonumber(v) or 0
 end
 
+-- The applier lag in seconds (0 without DuckDB).
+local function applier_lag()
+   if not duckdb_on() then
+      return 0
+   end
+   local _, l = con:query_row("SHOW GLOBAL STATUS LIKE 'duckdb_apply_lag_seconds'")
+   return tonumber(l) or 0
+end
+
 function analytic_event()
    local t = sysbench.rand.uniform(1, sysbench.opt.tables)
    local list = analytic_queries(t)
    local q = list[sysbench.rand.uniform(1, #list)]
    -- The applier lag this query meets (seconds behind the binary log).
-   local _, l = con:query_row("SHOW GLOBAL STATUS LIKE 'duckdb_apply_lag_seconds'")
-   l = tonumber(l) or 0
+   local l = applier_lag()
    lag.n = lag.n + 1
    lag.sum = lag.sum + l
    if l > lag.max then lag.max = l end
@@ -152,7 +165,7 @@ function analytic_event()
       s.why = "error: " .. (type(err) == "table" and tostring(err.sql_errmsg or err.errmsg or "?") or tostring(err))
    elseif session_offloads() > before then
       s.offloaded = s.offloaded + 1
-   else
+   elseif duckdb_on() and sysbench.opt.analytic_mode ~= "OFF" then
       -- On InnoDB: refused by the plugin (the last refusal of the server,
       -- usually this query's), or below the offload thresholds.
       local _, r = con:query_row("SHOW GLOBAL STATUS LIKE 'duckdb_offload_last_refusal'")
@@ -166,7 +179,8 @@ function analytic_done()
    table.sort(names)
    local lines = {string.format(
       "analytic thread %d (use_secondary_engine = %s): applier lag met by its queries: average %.1f s, max %d s",
-      sysbench.tid, sysbench.opt.analytic_mode, lag.n > 0 and lag.sum / lag.n or 0, lag.max)}
+      sysbench.tid, duckdb_on() and sysbench.opt.analytic_mode or "no DuckDB",
+      lag.n > 0 and lag.sum / lag.n or 0, lag.max)}
    for _, name in ipairs(names) do
       local s = stats[name]
       lines[#lines + 1] = string.format("  %-28s runs %4d  in DuckDB %4d  errors %3d  avg %.3f s",

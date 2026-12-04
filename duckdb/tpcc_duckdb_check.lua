@@ -463,6 +463,11 @@ function cmd_duckdb_check()
    con:query("SET SESSION autocommit = 1")
    -- Every query that can run in DuckDB does, whatever its cost.
    con:query("SET SESSION secondary_engine_cost_threshold = 0, duckdb_offload_min_rows = 0")
+   -- Byte-for-byte comparison: a grouped string must show InnoDB's spelling
+   -- or run on InnoDB (duckdb_grouped_spelling = STRICT; the default ANY may
+   -- show 'paris' where InnoDB shows 'Paris'). Plugins before the variable
+   -- (2026-12-02) behave as STRICT.
+   pcall(function() con:query("SET SESSION duckdb_grouped_spelling = STRICT") end)
    print("duckdb_check: waiting for the binlog applier ...")
    wait_applier(con)
    local warehouses = math.min(sysbench.opt.scale, tonumber(sysbench.opt.duckdb_check_warehouses))

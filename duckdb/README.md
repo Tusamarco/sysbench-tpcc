@@ -161,6 +161,12 @@ Reading it:
 - **The analytic events count in sysbench's tps and latency**: one
   query is one event. Compare runs with the same `--analytic_threads`, or
   read the TPC-C throughput from a run without them.
+- **InnoDB baseline**: for an apples-to-apples comparison keep
+  `--duckdb=on` and set `--analytic_mode=OFF`: the same tables, the same
+  sessions and purges, only the analytic queries answered by InnoDB. With
+  `--duckdb=off` the scripts behave as the originals (`autocommit = 0`, no
+  purge tag); the analytic threads then touch no DuckDB setting, so they
+  also run against a server without the plugin.
 - **Correctness**: duckdb_check runs the same analytic queries on InnoDB
   and in DuckDB after the run and compares the results (the comparison
   cannot be made during the run: the two engines would answer at
@@ -182,23 +188,31 @@ for each set of tables:
   `--duckdb_check_warehouses` warehouses, each run on InnoDB
   (`use_secondary_engine = OFF`) and again with `ON` and the offload
   thresholds at 0. When DuckDB ran it, the two results must be identical
-  (rows compared as sorted text).
+  (rows compared as sorted text). It sets `duckdb_grouped_spelling =
+  STRICT` for that: under the default `ANY`, a grouped `_ci` string may
+  show another spelling of the same value than InnoDB (`paris` for
+  `Paris`), which a byte-for-byte comparison would report as different.
 
 Each line says `IDENTICAL`, `DIFFERENT` (a bug: please report it with the
 line) or `REFUSED` (DuckDB did not run the query and InnoDB answered, with
 the plugin's reason: never a wrong result, a gap in what is offloaded). The
 last lines sum them up and say `duckdb_check PASSED` or `FAILED`.
 
-Example (scale 1, 3 minutes of run with tagged purges, 2026-12-02; with
-the analytic queries, at scale 2: 48 identical, 0 different, 4 refused):
+Example (scale 1, tagged purges and 2 analytic threads, 2026-12-02):
 
 ```
-IDENTICAL rows of order_line1: InnoDB 448685, DuckDB live 448685, archived 92952, purged with the tag 92952
-IDENTICAL customer by c_last 1 (1000 rows)
-REFUSED   check 8, set 1, warehouse 1: duckdb_prepare: Binder Error: column "w_ytd" must appear in the GROUP BY clause ...
-duckdb_check: 28 identical, 0 different, 2 refused (InnoDB answers them)
+IDENTICAL rows of history1: InnoDB 31133, DuckDB live 31133, archived 10290, purged with the tag 10290
+IDENTICAL rows of order_line1: InnoDB 404196, DuckDB live 404196, archived 9845, purged with the tag 9845
+IDENTICAL check 8, set 1, warehouse 1 (1 rows)
+IDENTICAL check 9, set 1, warehouse 1 (1 rows)
+duckdb_check: 42 identical, 0 different, 0 refused (InnoDB answers them)
 duckdb_check PASSED
 ```
+
+TPC-C checks 8 and 9 (a column dependent on GROUP BY, shown without an
+aggregate) ran on InnoDB before the plugin of 2026-12-02 (`REFUSED ...
+Binder Error: column "w_ytd" must appear in the GROUP BY clause`); this
+check found that gap (DWL-09 item 13).
 
 ## Good to know
 

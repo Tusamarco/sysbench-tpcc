@@ -98,6 +98,141 @@ O="--db-driver=mysql --mysql-socket=/tmp/mysql.sock --mysql-user=root --mysql-db
    sysbench ./tpcc_duckdb.lua $O cleanup
    ```
 
+## Variant: without purges
+
+To test the copies and the analytic queries without history, leave the
+purge out: `--enable_purge` is `no` by default, and `--duckdb_history` can
+stay empty (every table is then a plain copy, the same rows as InnoDB).
+
+```bash
+O="--db-driver=mysql --mysql-socket=/tmp/mysql.sock --mysql-user=root --mysql-db=sbt \
+   --tables=1 --scale=10 --duckdb=on"
+
+sysbench ./tpcc_duckdb.lua $O --threads=8 prepare
+sysbench ./tpcc_duckdb.lua $O --threads=1 duckdb_load
+sysbench ./tpcc_duckdb.lua $O --threads=10 --analytic_threads=2 --analytic_mode=ON \
+         --time=600 --report-interval=10 run
+sysbench ./tpcc_duckdb.lua $O --threads=1 duckdb_check
+sysbench ./tpcc_duckdb.lua $O check
+sysbench ./tpcc_duckdb.lua $O cleanup
+```
+
+What changes without purges:
+
+- `duckdb_check` reports no archived rows, and every row count is the
+  plain comparison of InnoDB with DuckDB;
+- the original consistency checks (`check`) all pass, 8, 9, 10 and 12
+  included: no order or history row is deleted;
+- no `TRANSACTION_GTID_TAG` privilege is needed (`DUCKDB_HISTORY_READER`
+  still is, for duckdb_check);
+- you may keep `--duckdb_history=orders,order_line,history`: the tables
+  then have history copies that simply never receive an archived row,
+  which measures the cost of the history copies without purges.
+
+## Comparing DuckDB with InnoDB on the same load
+
+The same analytic queries, once answered by DuckDB and once by InnoDB, on
+the same tables. Only `--analytic_mode` changes between the two runs:
+
+| Run | `--analytic_mode` | Who answers the analytic queries |
+|---|---|---|
+| DuckDB | `FORCED` | DuckDB, always (an error instead if it cannot; duckdb_check shows none for these queries) |
+| InnoDB | `OFF` | InnoDB |
+
+Keep `--duckdb=on` in both runs: the tables, sessions and copies stay the
+same, and only the engine that answers changes. (`ON` lets MySQL choose
+per query by cost: at a small scale it leaves some queries on InnoDB, see
+"Analytic threads" below; use `FORCED` to put the whole analytic load on
+DuckDB.)
+
+### 1. Analytic load only (the same data in both runs)
+
+Every thread runs analytic queries (`--analytic_threads` equal to
+`--threads`): nothing writes, so both runs read exactly the same data and
+no reload is needed between them.
+
+```bash
+O="--db-driver=mysql --mysql-socket=/tmp/mysql.sock --mysql-user=root --mysql-db=sbt \
+   --tables=1 --scale=10 --duckdb=on"
+sysbench ./tpcc_duckdb.lua $O --threads=8 prepare
+sysbench ./tpcc_duckdb.lua $O --threads=1 duckdb_load
+
+A="--threads=8 --analytic_threads=8 --time=300 --report-interval=10"
+
+# Warm both engines' caches with a short run each (results not kept)
+sysbench ./tpcc_duckdb.lua $O $A --time=60 --analytic_mode=OFF run > /dev/null
+sysbench ./tpcc_duckdb.lua $O $A --time=60 --analytic_mode=FORCED run > /dev/null
+
+sysbench ./tpcc_duckdb.lua $O $A --analytic_mode=FORCED run | tee duckdb.out
+sysbench ./tpcc_duckdb.lua $O $A --analytic_mode=OFF    run | tee innodb.out
+```
+
+### 2. Analytic load with TPC-C running (HTAP)
+
+TPC-C threads write while the analytic threads read. The data changes
+during a run, so start both runs from the same data: drop and re-create
+before each one.
+
+```bash
+H="--threads=10 --analytic_threads=2 --time=600 --report-interval=10"
+for MODE in FORCED OFF; do
+  sysbench ./tpcc_duckdb.lua $O cleanup
+  sysbench ./tpcc_duckdb.lua $O --threads=8 prepare
+  sysbench ./tpcc_duckdb.lua $O --threads=1 duckdb_load
+  sysbench ./tpcc_duckdb.lua $O $H --analytic_mode=$MODE run | tee htap_$MODE.out
+done
+```
+
+Here the comparison has two sides: how fast the analytic queries are,
+and how much they slow TPC-C down. A third run with `--analytic_threads=0`
+(`--threads=8`) gives TPC-C alone, the reference for that.
+
+### Reading the results
+
+- **Per query**: at the end each analytic thread prints one line per
+  query (runs, how many ran in DuckDB, errors, average time). Averages
+  over all threads, per query, side by side:
+
+  ```bash
+  for f in duckdb.out innodb.out; do
+    echo "== $f"
+    awk '/ runs .* in DuckDB .* avg / {
+           i = index($0, " runs "); q = substr($0, 1, i); gsub(/^ +| +$/, "", q)
+           split(substr($0, i + 1), f, / +/)   # runs N in DuckDB D errors E avg T s
+           n[q] += f[2]; d[q] += f[5]; t[q] += f[2] * f[9]}
+         END {for (q in n) printf "  %-28s runs %5d  in DuckDB %5d  avg %.3f s\n", q, n[q], d[q], t[q] / n[q]}' \
+         "$f" | sort
+  done
+  ```
+
+  In the DuckDB run, "in DuckDB" must equal "runs" (with `FORCED` a
+  query DuckDB cannot run counts as an error instead).
+- **Throughput**: the intermediate reports (`--report-interval`) give
+  tps and latency; one analytic query is one event. With the analytic load
+  only, tps is the number of analytic queries per second; in the HTAP runs
+  it mixes TPC-C transactions and analytic queries, so compare the TPC-C
+  side with the run without analytic threads.
+- **Correctness** is not part of a timing run: run `duckdb_check` after
+  the DuckDB run (it compares every analytic query's result on both
+  engines).
+
+### Make the comparison fair
+
+- **The same server and the same data** for both runs (same `$O`, same
+  scale); for the HTAP runs, re-created before each run as above.
+- **Memory**: InnoDB answers from its buffer pool and DuckDB from its own
+  cache (`duckdb_memory_limit`). Give both room for the data, or say in
+  the results which one had less; a cold InnoDB reads from disk and looks
+  slower than it is: hence the warm-up runs.
+- **Threads**: DuckDB runs each query on `duckdb_threads` threads, InnoDB
+  on one per query; with 8 analytic threads and `duckdb_threads = 8` the
+  two engines use the machine differently. Note both settings with the
+  results.
+- **Scale**: at scale 1 or 2 everything fits in memory and queries take
+  milliseconds, where fixed costs (parsing, planning, sending the query
+  to DuckDB) weigh most. Compare at the scale you care about (10 and
+  above).
+
 ## Options added
 
 | Option | Default | Meaning |

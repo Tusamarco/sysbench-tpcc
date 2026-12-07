@@ -91,7 +91,30 @@ O="--db-driver=mysql --mysql-socket=/tmp/mysql.sock --mysql-user=root --mysql-db
    the purge deletes those rows from InnoDB. duckdb_check compares InnoDB
    with DuckDB instead, which purges do not affect.
 
-6. **Clean up**: unloads the copies (confirming that the archived rows go),
+6. **Unload the DuckDB copies, keep the InnoDB tables** (to load them
+   again later, or to compare with no copy at all):
+
+   ```bash
+   sysbench ./tpcc_duckdb.lua $O --threads=1 duckdb_unload
+   ```
+
+   Every copy is unloaded (`ALTER TABLE ... SECONDARY_UNLOAD`, one set of
+   tables per thread) **except the history copies** (`retain_history`):
+   they hold the archived rows, which exist only in DuckDB, so they are
+   skipped with a note. To unload them too, deleting their archived rows:
+
+   ```bash
+   sysbench ./tpcc_duckdb.lua $O --threads=1 --duckdb_unload_history=on duckdb_unload
+   ```
+
+   This also empties `duckdb_purge_log` (its rows count archived rows
+   that are gone), so a later `duckdb_load` and `duckdb_check` start
+   clean. Whether a copy has history is read from the server
+   (`information_schema.DUCKDB_TABLES`), not from `--duckdb_history`.
+   Check: `SELECT TABLE_NAME, STATE, RETAIN_HISTORY FROM
+   information_schema.DUCKDB_TABLES;` (no row: no copy left).
+
+7. **Clean up**: unloads the copies (confirming that the archived rows go),
    then drops the tables and the purge log.
 
    ```bash
@@ -258,8 +281,9 @@ sysbench ./tpcc_duckdb.lua $O $A --analytic_mode=OFF    run | tee baseline_innod
 | `--analytic_threads` | `0` | The last N of `--threads` run analytic queries instead of TPC-C transactions. **Equal to `--threads`: no thread runs TPC-C, nothing is written** (the read-only baseline, not a TPC-C run). |
 | `--analytic_mode` | `ON` | `use_secondary_engine` of the analytic threads: `ON` (production: DuckDB when the query is worth it), `FORCED` (always DuckDB, or an error), `OFF` (an InnoDB baseline for the same load). |
 | `--analytic_wait_applied` | `off` | `on`: the analytic queries wait for the binlog applier (`duckdb_offload_wait_applied`). |
+| `--duckdb_unload_history` | `off` | `duckdb_unload`: `on` also unloads the copies with `retain_history`, deleting their archived rows (they exist only in DuckDB), and empties `duckdb_purge_log`. |
 
-New commands: `duckdb_load`, `duckdb_check`.
+New commands: `duckdb_load`, `duckdb_unload`, `duckdb_check`.
 
 ## Analytic threads
 

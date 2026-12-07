@@ -21,7 +21,8 @@
 -- 2026-present, Marco Tusa: options --duckdb, --duckdb_history,
 -- --history_undo_days, --purge_tag, --purge_weight,
 -- --duckdb_check_warehouses, --analytic_threads, --analytic_mode,
--- --analytic_wait_applied; commands duckdb_load and duckdb_check. With
+-- --analytic_wait_applied, --duckdb_unload_history; commands duckdb_load,
+-- duckdb_unload and duckdb_check. With
 -- --duckdb=off every script behaves as the original.
 -- -----------------------------------------------------------------------------
 
@@ -41,7 +42,7 @@ function init()
 end
 
 if sysbench.cmdline.command == nil then
-   error("Command is required. Supported commands: prepare, run, cleanup, check, duckdb_load, duckdb_check, help")
+   error("Command is required. Supported commands: prepare, run, cleanup, check, duckdb_load, duckdb_unload, duckdb_check, help")
 end
 
 MAXITEMS=100000
@@ -92,7 +93,9 @@ sysbench.cmdline.options = {
    analytic_mode =
       {"use_secondary_engine of the analytic threads (ON, FORCED, OFF: InnoDB baseline)", "ON"},
    analytic_wait_applied =
-      {"Analytic queries wait for the binlog applier (duckdb_offload_wait_applied: on, off)", "off"}
+      {"Analytic queries wait for the binlog applier (duckdb_offload_wait_applied: on, off)", "off"},
+   duckdb_unload_history =
+      {"duckdb_unload: also unload the copies with retain_history, deleting their archived rows (on, off)", "off"}
 }
 
 -- DuckDB secondary engine (DUCKDB_SE) -----------------------------------------
@@ -218,11 +221,55 @@ function cmd_duckdb_load()
    end
 end
 
+-- Unload the DuckDB copies (ALTER TABLE ... SECONDARY_UNLOAD), tables in
+-- parallel: one set of tables per thread. The InnoDB tables stay, with
+-- their rows. A copy with retain_history holds the only copy of the
+-- archived rows: it is unloaded only with --duckdb_unload_history=on (the
+-- plugin's duckdb_unload_history_confirm), otherwise skipped with a note;
+-- then the purge log is emptied, since its rows describe archived rows
+-- that are gone. Whether a copy has history is read from the server
+-- (information_schema.DUCKDB_TABLES), not from --duckdb_history.
+function cmd_duckdb_unload()
+   local drv = sysbench.sql.driver()
+   local con = drv:connect()
+   local with_history = sysbench.opt.duckdb_unload_history == "on"
+   if with_history then
+      con:query("SET SESSION duckdb_unload_history_confirm = ON")
+   end
+   for i = sysbench.tid % sysbench.opt.threads + 1, sysbench.opt.tables,
+   sysbench.opt.threads do
+      for _, base in ipairs(DUCKDB_TABLES) do
+         local name = base .. i
+         local history = con:query_row(string.format(
+            "SELECT RETAIN_HISTORY FROM information_schema.DUCKDB_TABLES " ..
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '%s'", name))
+         if history == nil then
+            print(string.format("%s has no DuckDB copy: nothing to unload", name))
+         elseif history == "YES" and not with_history then
+            print(string.format("%s skipped: its copy holds the archived rows " ..
+               "(retain_history); --duckdb_unload_history=on unloads it and deletes them", name))
+         else
+            local t0 = os.time()
+            con:query("ALTER TABLE " .. name .. " SECONDARY_UNLOAD")
+            print(string.format("unloaded %s from DuckDB (%d s)%s", name, os.time() - t0,
+               history == "YES" and ", its archived rows deleted" or ""))
+         end
+      end
+   end
+   if with_history then
+      con:query("SET SESSION duckdb_unload_history_confirm = OFF")
+      if sysbench.tid == 0 then
+         pcall(function() con:query("TRUNCATE TABLE duckdb_purge_log") end)
+      end
+   end
+end
+
 -- Implement parallel prepare and prewarm commands
 sysbench.cmdline.commands = {
    prepare = {cmd_prepare, sysbench.cmdline.PARALLEL_COMMAND},
    check = {cmd_check, sysbench.cmdline.PARALLEL_COMMAND},
    duckdb_load = {cmd_duckdb_load, sysbench.cmdline.PARALLEL_COMMAND},
+   duckdb_unload = {cmd_duckdb_unload, sysbench.cmdline.PARALLEL_COMMAND},
    duckdb_check = {function() cmd_duckdb_check() end}
 }
 

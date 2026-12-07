@@ -145,35 +145,16 @@ per query by cost: at a small scale it leaves some queries on InnoDB, see
 "Analytic threads" below; use `FORCED` to put the whole analytic load on
 DuckDB.)
 
-### 1. Analytic load only (the same data in both runs)
+### 1. TPC-C with analytic queries (HTAP): the main comparison
 
-Every thread runs analytic queries (`--analytic_threads` equal to
-`--threads`): nothing writes, so both runs read exactly the same data and
-no reload is needed between them.
+This is the TPC-C test: TPC-C threads write (new orders, payments,
+deliveries, and purges if enabled) while the analytic threads read. The
+data changes during a run, so start both runs from the same data: drop
+and re-create before each one.
 
 ```bash
 O="--db-driver=mysql --mysql-socket=/tmp/mysql.sock --mysql-user=root --mysql-db=sbt \
    --tables=1 --scale=10 --duckdb=on"
-sysbench ./tpcc_duckdb.lua $O --threads=8 prepare
-sysbench ./tpcc_duckdb.lua $O --threads=1 duckdb_load
-
-A="--threads=8 --analytic_threads=8 --time=300 --report-interval=10"
-
-# Warm both engines' caches with a short run each (results not kept)
-sysbench ./tpcc_duckdb.lua $O $A --time=60 --analytic_mode=OFF run > /dev/null
-sysbench ./tpcc_duckdb.lua $O $A --time=60 --analytic_mode=FORCED run > /dev/null
-
-sysbench ./tpcc_duckdb.lua $O $A --analytic_mode=FORCED run | tee duckdb.out
-sysbench ./tpcc_duckdb.lua $O $A --analytic_mode=OFF    run | tee innodb.out
-```
-
-### 2. Analytic load with TPC-C running (HTAP)
-
-TPC-C threads write while the analytic threads read. The data changes
-during a run, so start both runs from the same data: drop and re-create
-before each one.
-
-```bash
 H="--threads=10 --analytic_threads=2 --time=600 --report-interval=10"
 for MODE in FORCED OFF; do
   sysbench ./tpcc_duckdb.lua $O cleanup
@@ -187,6 +168,36 @@ Here the comparison has two sides: how fast the analytic queries are,
 and how much they slow TPC-C down. A third run with `--analytic_threads=0`
 (`--threads=8`) gives TPC-C alone, the reference for that.
 
+### 2. Read-only baseline: NOT a TPC-C run
+
+> **This is not TPC-C.** With `--analytic_threads` equal to `--threads`
+> every thread is an analytic thread: no thread runs a TPC-C
+> transaction, **nothing is written** (no new order, payment, delivery or
+> purge), and the binlog applier has nothing to apply. It is a read-only
+> analytic benchmark that uses the TPC-C tables, nothing more.
+
+What it is good for: the plainest engine-against-engine comparison, the
+same analytic queries on exactly the same data in both runs (nothing
+changes between them, so no reload is needed), with no write load and no
+applier in the way. Use it as a baseline next to the HTAP runs above,
+never instead of them, and label its results "read-only baseline, no
+writes".
+
+```bash
+sysbench ./tpcc_duckdb.lua $O --threads=8 prepare
+sysbench ./tpcc_duckdb.lua $O --threads=1 duckdb_load
+
+# --analytic_threads equal to --threads: all threads analytic, no writes
+A="--threads=8 --analytic_threads=8 --time=300 --report-interval=10"
+
+# Warm both engines' caches with a short run each (results not kept)
+sysbench ./tpcc_duckdb.lua $O $A --time=60 --analytic_mode=OFF run > /dev/null
+sysbench ./tpcc_duckdb.lua $O $A --time=60 --analytic_mode=FORCED run > /dev/null
+
+sysbench ./tpcc_duckdb.lua $O $A --analytic_mode=FORCED run | tee baseline_duckdb.out
+sysbench ./tpcc_duckdb.lua $O $A --analytic_mode=OFF    run | tee baseline_innodb.out
+```
+
 ### Reading the results
 
 - **Per query**: at the end each analytic thread prints one line per
@@ -194,7 +205,7 @@ and how much they slow TPC-C down. A third run with `--analytic_threads=0`
   over all threads, per query, side by side:
 
   ```bash
-  for f in duckdb.out innodb.out; do
+  for f in htap_FORCED.out htap_OFF.out; do   # or baseline_duckdb.out baseline_innodb.out
     echo "== $f"
     awk '/ runs .* in DuckDB .* avg / {
            i = index($0, " runs "); q = substr($0, 1, i); gsub(/^ +| +$/, "", q)
@@ -208,10 +219,10 @@ and how much they slow TPC-C down. A third run with `--analytic_threads=0`
   In the DuckDB run, "in DuckDB" must equal "runs" (with `FORCED` a
   query DuckDB cannot run counts as an error instead).
 - **Throughput**: the intermediate reports (`--report-interval`) give
-  tps and latency; one analytic query is one event. With the analytic load
-  only, tps is the number of analytic queries per second; in the HTAP runs
-  it mixes TPC-C transactions and analytic queries, so compare the TPC-C
-  side with the run without analytic threads.
+  tps and latency; one analytic query is one event. In the HTAP runs tps
+  mixes TPC-C transactions and analytic queries, so compare the TPC-C side
+  with the run without analytic threads; in the read-only baseline tps is
+  the number of analytic queries per second.
 - **Correctness** is not part of a timing run: run `duckdb_check` after
   the DuckDB run (it compares every analytic query's result on both
   engines).
@@ -219,7 +230,8 @@ and how much they slow TPC-C down. A third run with `--analytic_threads=0`
 ### Make the comparison fair
 
 - **The same server and the same data** for both runs (same `$O`, same
-  scale); for the HTAP runs, re-created before each run as above.
+  scale): re-created before each HTAP run, as above; the read-only
+  baseline writes nothing, so its runs share the data.
 - **Memory**: InnoDB answers from its buffer pool and DuckDB from its own
   cache (`duckdb_memory_limit`). Give both room for the data, or say in
   the results which one had less; a cold InnoDB reads from disk and looks
@@ -243,7 +255,7 @@ and how much they slow TPC-C down. A third run with `--analytic_threads=0`
 | `--purge_tag` | `off` | `on`: the purge transaction runs under `gtid_next = 'AUTOMATIC:duckdb_avoid_purge'`, so the tables with `retain_history` keep the purged rows in DuckDB as archived rows. Needs `--enable_purge=yes`. |
 | `--purge_weight` | `1` | How often the purge runs among the 23 TPC-C transactions (with `--enable_purge=yes`): 1 is about 4% of the transactions, 2 about 8%. |
 | `--duckdb_check_warehouses` | `2` | duckdb_check: the warehouses the TPC-C checks compare (1..N). |
-| `--analytic_threads` | `0` | The last N of `--threads` run analytic queries instead of TPC-C transactions. |
+| `--analytic_threads` | `0` | The last N of `--threads` run analytic queries instead of TPC-C transactions. **Equal to `--threads`: no thread runs TPC-C, nothing is written** (the read-only baseline, not a TPC-C run). |
 | `--analytic_mode` | `ON` | `use_secondary_engine` of the analytic threads: `ON` (production: DuckDB when the query is worth it), `FORCED` (always DuckDB, or an error), `OFF` (an InnoDB baseline for the same load). |
 | `--analytic_wait_applied` | `off` | `on`: the analytic queries wait for the binlog applier (`duckdb_offload_wait_applied`). |
 
@@ -255,6 +267,9 @@ In production an analytic query reads a large data set and does not need
 the last commit of a second ago: the newest changes may still be queued
 in the plugin's binlog applier. The analytic threads work that way:
 
+- they are the **last** `--analytic_threads` of `--threads`; the others
+  run TPC-C. With `--analytic_threads` equal to `--threads` there is no
+  TPC-C thread left: **no writes at all** (see "Read-only baseline");
 - `autocommit = 1`, `use_secondary_engine = --analytic_mode`, and no
   wait for the applier (`duckdb_offload_wait_applied = OFF`);
 - each event is one query, chosen at random among the CH-benCHmark
